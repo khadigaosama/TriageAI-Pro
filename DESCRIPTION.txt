@@ -1,0 +1,1 @@
+An end-to-end Machine Learning pipeline for classifying patient triage levels (Critical, High, Medium, Low) using 11 classification models trained on clinical data. Features a Jupyter notebook with full EDA, feature engineering, and model evaluation, plus a premium Streamlit web dashboard with real-time predictions, multi-model comparison, and Arabic/English support.

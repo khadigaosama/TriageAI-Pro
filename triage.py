@@ -1,584 +1,521 @@
 import streamlit as st
 import joblib
 import pandas as pd
+import numpy as np
 from sklearn.preprocessing import LabelEncoder
-from PIL import Image
-import plotly.express as px
 from io import BytesIO
 from reportlab.lib.pagesizes import letter
 from reportlab.pdfgen import canvas
-import shap
-import matplotlib.pyplot as plt
+import plotly.express as px
+import plotly.graph_objects as go
+from datetime import datetime
+import os
 
+from styles import MAIN_CSS, HEARTBEAT_SVG, RTL_CSS
+from translations import (T, VALUE_TRANSLATIONS, PREDICTION_TRANSLATIONS,
+                          REVERSE_TRANSLATIONS, TRIAGE_COLORS, TRIAGE_BADGES,
+                          COLOR_TO_LEVEL)
 
+st.set_page_config(page_title="TriageAI Pro", page_icon="🏥", layout="wide")
+st.markdown(MAIN_CSS, unsafe_allow_html=True)
 
-st.markdown("""
-    <style>
-    /* Dark background with soft gradient */
-    .stApp {
-        background: linear-gradient(to bottom right, #1e1e2f, #2c2c3e);
-        font-family: 'Segoe UI', 'Inter', sans-serif;
-        color: #f0f0f5;
-    }
+# ── Session State ──
+for key, default in [("lang", "English"), ("history", []), ("prediction", None),
+                      ("input_data", None), ("explanation", [])]:
+    if key not in st.session_state:
+        st.session_state[key] = default
 
-    /* Sidebar styling */
-    section[data-testid="stSidebar"] {
-        background-color: #2b2b3c;
-        color: #f0f0f5;
-        border-right: 1px solid #444;
-    }
+# ── Language ──
+st.session_state["lang"] = st.sidebar.selectbox(
+    "🌍 Language / اللغة", ["English", "Arabic"],
+    index=["English", "Arabic"].index(st.session_state["lang"]))
+lang = st.session_state["lang"]
+is_ar = lang == "Arabic"
+if is_ar:
+    st.markdown(RTL_CSS, unsafe_allow_html=True)
 
-    /* Inputs & selectboxes */
-    .stSelectbox > div, .stNumberInput > div, .stTextInput > div {
-        background-color: #3a3a4f;
-        color: #ffffff;
-        border: 1px solid #555;
-        border-radius: 8px;
-    }
+def _(key):
+    return T.get(key, {}).get("Arabic" if is_ar else "English", key)
 
-    /* Headings */
-    h1, h2, h3 {
-        color: #ffffff;
-    }
+def translate_value(v):
+    return VALUE_TRANSLATIONS.get(v, v) if isinstance(v, str) and is_ar else v
 
-    /* Buttons */
-    .stButton>button {
-        background-color: #3b82f6;
-        color: white;
-        border-radius: 8px;
-        padding: 0.6rem 1.2rem;
-        border: none;
-        font-weight: bold;
-        transition: 0.3s;
-    }
+def get_opts(opts):
+    return [VALUE_TRANSLATIONS[o] if is_ar else o for o in opts]
 
-    .stButton>button:hover {
-        background-color: #2563eb;
-    }
+def rev(v):
+    return REVERSE_TRANSLATIONS.get(v, v)
 
-    /* DataFrame/Table background */
-    .stDataFrame, .stTable {
-        background-color: #2e2e3e;
-        border-radius: 10px;
-        box-shadow: 0 2px 6px rgba(0,0,0,0.4);
-        padding: 1rem;
-        color: #f0f0f5;
-    }
+def translated_pred(p):
+    return PREDICTION_TRANSLATIONS.get(p, p) if is_ar else p
 
-    /* Fix table font */
-    .stDataFrame table {
-        font-size: 0.95rem;
-        color: #f0f0f5;
-    }
-
-    /* Misc elements */
-    .stMarkdown, .stText {
-        color: #f0f0f5;
-    }
-    </style>
-""", unsafe_allow_html=True)
-
-
-
-# Initialize session state
-if "lang" not in st.session_state:
-    st.session_state["lang"] = "English"
-if "export_format" not in st.session_state:
-    st.session_state["export_format"] = "CSV"
-if "input_data" not in st.session_state:
-    st.session_state["input_data"] = None
-if "prediction" not in st.session_state:
-    st.session_state["prediction"] = None
-if "explanation" not in st.session_state:
-    st.session_state["explanation"] = []
-
-# Model selection
-model_files = {
+# ── Models ──
+MODEL_FILES = {
     "Extra Trees": "extra_trees_model.pkl",
     "Random Forest": "random_forest_model.pkl",
     "Decision Tree": "decision_tree_model.pkl",
     "KNN": "knn_model.pkl",
-    "Naive Bayes": "naive_bayes_model.pkl",
     "Logistic Regression": "logistic_regression_model.pkl",
     "Linear SVM": "linear_svm_model.pkl",
     "RBF SVM": "rbf_svm_model.pkl",
     "AdaBoost": "adaboost_model.pkl",
     "Gradient Boosting": "gradient_boosting_model.pkl",
-    
 }
 
-selected_model_name = st.sidebar.selectbox("Choose Model", list(model_files.keys()))
-model = joblib.load(model_files[selected_model_name])
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
+def load_model(name):
+    path = os.path.join(BASE_DIR, MODEL_FILES[name])
+    if os.path.exists(path):
+        return joblib.load(path)
+    return None
 
-# Button and dropdown hover/animation styles
-st.markdown("""
-    <style>
-    .stButton>button {
-        transition: all 0.3s ease-in-out;
-        border: 2px solid transparent;
-        border-radius: 8px;
-    }
-    .stButton>button:hover {
-        border: 2px solid #2c6bed;
-        background-color: #eef3ff;
-        color: #2c6bed;
-    }
-    .stSelectbox>div>div {
-        transition: all 0.3s ease-in-out;
-        border: 2px solid transparent;
-        border-radius: 5px;
-    }
-    .stSelectbox>div>div:hover {
-        border: 2px solid #2c6bed;
-        box-shadow: 0 0 6px rgba(44, 107, 237, 0.4);
-    }
-    label[data-baseweb="form-control"]:before {
-        content: attr(data-icon) " ";
-        font-size: 1rem;
-        margin-right: 0.5rem;
-        color: #2c6bed;
-    }
-    </style>
-""", unsafe_allow_html=True)
+st.sidebar.markdown("---")
+selected_model_name = st.sidebar.selectbox("🧠 Choose Model", list(MODEL_FILES.keys()))
+model = load_model(selected_model_name)
 
-
-
-
-
-# Language selector
-st.session_state["lang"] = st.sidebar.selectbox("Language / اللغة", ["English", "Arabic"], index=["English", "Arabic"].index(st.session_state["lang"]))
-lang = st.session_state["lang"]
-is_ar = lang == "Arabic"
-
-# RTL layout for Arabic
-if is_ar:
-    st.markdown("""
-        <style>
-        .stApp {
-            direction: rtl;
-            text-align: right;
-            font-family: 'Amiri', serif;
-            font-size: 1.05rem;
-        }
-        .css-1kyxreq, .css-1v0mbdj, .css-1q8dd3e, .css-1rs6os {
-            direction: rtl !important;
-            text-align: right !important;
-        }
-        </style>
-    """, unsafe_allow_html=True)
-
-# Translations
-T = {
-    "title": {"English": "Patient Triage Prediction", "Arabic": "نظام تصنيف حالة المريض"},
-    "gender": {"English": "👨‍⚕️ Gender", "Arabic": "👨‍⚕️ النوع"},
-    "chest pain type": {"English": "❤️ Chest Pain Type", "Arabic": "❤️ نوع ألم الصدر"},
-    "exercise angina": {"English": "🏃‍♂️ Exercise Angina", "Arabic": "🏃‍♂️ الذبحة الصدرية من المجهود"},
-    "hypertension": {"English": "🔳 Hypertension", "Arabic": "🔳 ارتفاع ضغط الدم"},
-    "heart_disease": {"English": "❤️ Heart Disease", "Arabic": "❤️ أمراض القلب"},
-    "smoking_status": {"English": "🚬 Smoking Status", "Arabic": "🚬 حالة التدخين"},
-    "blood pressure": {"English": "⏰ Blood Pressure", "Arabic": "⏰ ضغط الدم"},
-    "cholesterol": {"English": "🧃 Cholesterol", "Arabic": "🧃 الكوليسترول"},
-    "max heart rate": {"English": "❤️ Max Heart Rate", "Arabic": "❤️ أقصى معدل لضربات القلب"},
-    "plasma glucose": {"English": "☕ Plasma Glucose", "Arabic": "☕ جلوكوز البلازما"},
-    "skin_thickness": {"English": "🦼 Skin Thickness", "Arabic": "🦼 سمك الجلد"},
-    "insulin": {"English": "📊 Insulin", "Arabic": "📊 الأنسولين"},
-    "bmi": {"English": "🏋️ BMI", "Arabic": "🏋️ مؤشر كتلة الجسم"},
-    "diabetes_pedigree": {"English": "👥 Diabetes Pedigree", "Arabic": "👥 تاريخ العائلة مع السكري"},
-    "age": {"English": "⏳ Age", "Arabic": "⏳ العمر"},
-    "predict": {"English": "🔮 Predict Triage Level", "Arabic": "🔮 تنبؤ بمستوى الطوارئ"},
-    "confidence": {"English": "🔢 Confidence Levels", "Arabic": "🔢 مستويات الثقة"},
-    "explanation": {"English": "📄 Explanation Report", "Arabic": "📄 تقرير التفسير"},
-    "patient_data": {"English": "📈 Patient Input Data", "Arabic": "📈 بيانات المريض"},
-}
-
-def _(key):
-    return T[key]["Arabic"] if is_ar else T[key]["English"]
-
-# Value translations for user inputs
-VALUE_TRANSLATIONS = {
-    "Male": "ذكر", "Female": "أنثى",
-    "typical": "نموذجي", "atypical": "غير نمطي", "non-anginal": "غير صدري", "asymptomatic": "بدون أعراض",
-    "Yes": "نعم", "No": "لا",
-    "never smoked": "لم يدخن أبدًا", "formerly smoked": "كان يدخن سابقًا", "smokes": "يدخن", "Unknown": "غير معروف"
-}
-
-def translate_value(value):
-    if isinstance(value, str) and is_ar:
-        return VALUE_TRANSLATIONS.get(value, value)
-    return value
-
-# Translate input options to Arabic if needed
-REVERSE_TRANSLATIONS = {v: k for k, v in VALUE_TRANSLATIONS.items()}
-
-def get_input_options(options):
-    return [VALUE_TRANSLATIONS[o] if is_ar else o for o in options]
-
-def reverse_translate(value):
-    return REVERSE_TRANSLATIONS.get(value, value)
-
-# Adjust sidebar style for RTL
-if is_ar:
-    st.markdown("""
-        <style>
-        section[data-testid="stSidebar"] > div:first-child {
-            direction: rtl;
-            text-align: right;
-        }
-        </style>
-    """, unsafe_allow_html=True)
-
-# --- Patient Input Form (Dynamic Language Support) ---
-def user_input_features():
-    gender = st.sidebar.selectbox(_( "gender"), get_input_options(["Male", "Female"]))
-    chest_pain_type = st.sidebar.selectbox(_( "chest pain type"), get_input_options(["typical", "atypical", "non-anginal", "asymptomatic"]))
-    exercise_angina = st.sidebar.selectbox(_( "exercise angina"), get_input_options(["Yes", "No"]))
-    hypertension = st.sidebar.selectbox(_( "hypertension"), get_input_options(["Yes", "No"]))
-    heart_disease = st.sidebar.selectbox(_( "heart_disease"), get_input_options(["Yes", "No"]))
-    smoking_status = st.sidebar.selectbox(_( "smoking_status"), get_input_options(["never smoked", "formerly smoked", "smokes", "Unknown"]))
-
-    blood_pressure = st.sidebar.number_input(_( "blood pressure"), 80, 200, 120)
-    cholesterol = st.sidebar.number_input(_( "cholesterol"), 100, 400, 180)
-    max_heart_rate = st.sidebar.number_input(_( "max heart rate"), 60, 220, 160)
-    plasma_glucose = st.sidebar.number_input(_( "plasma glucose"), 50, 300, 90)
-    skin_thickness = st.sidebar.number_input(_( "skin_thickness"), 7, 100, 25)
-    insulin = st.sidebar.number_input(_( "insulin"), 0, 900, 80)
-    bmi = st.sidebar.number_input(_( "bmi"), 10.0, 60.0, 24.5)
-    diabetes_pedigree = st.sidebar.number_input(_( "diabetes_pedigree"), 0.0, 2.5, 0.5)
-    age = st.sidebar.number_input(_( "age"), 1, 120, 50)
-
-    data = {
-        "gender": reverse_translate(gender),
-        "chest pain type": reverse_translate(chest_pain_type),
-        "exercise angina": reverse_translate(exercise_angina),
-        "hypertension": reverse_translate(hypertension),
-        "heart_disease": reverse_translate(heart_disease),
-        "smoking_status": reverse_translate(smoking_status),
-        "blood pressure": blood_pressure,
-        "cholesterol": cholesterol,
-        "max heart rate": max_heart_rate,
-        "plasma glucose": plasma_glucose,
-        "skin_thickness": skin_thickness,
-        "insulin": insulin,
-        "bmi": bmi,
-        "diabetes_pedigree": diabetes_pedigree,
-        "age": age
-    }
-
-    return pd.DataFrame([data])
-
-
-# Translate prediction result
-PREDICTION_TRANSLATIONS = {
-    "Low": "منخفض",
-    "Medium": "متوسط",
-    "High": "مرتفع",
-    "Critical": "حرج"
-}
-
-def translated_prediction(pred):
-    return PREDICTION_TRANSLATIONS.get(pred, pred) if is_ar else pred
-
-# Translate column values
-original_input_df = st.session_state["input_data"] if st.session_state["input_data"] is not None else pd.DataFrame()
-translated_df = original_input_df.applymap(translate_value)
-translated_export_df = translated_df.copy()
-translated_export_df["Triage Prediction"] = translated_prediction(st.session_state["prediction"]) if st.session_state["prediction"] else ""
-
-
-st.title(_( "title"))
-st.sidebar.header(_( "patient_data"))
+# ── Sidebar Input ──
+st.sidebar.markdown(f"### {_('patient_data')}")
 
 def user_input_features():
-    gender = st.sidebar.selectbox(_( "gender"), ["Male", "Female"])
-    chest_pain_type = st.sidebar.selectbox(_( "chest pain type"), ["typical", "atypical", "non-anginal", "asymptomatic"])
-    exercise_angina = st.sidebar.selectbox(_( "exercise angina"), ["Yes", "No"])
-    hypertension = st.sidebar.selectbox(_( "hypertension"), ["Yes", "No"])
-    heart_disease = st.sidebar.selectbox(_( "heart_disease"), ["Yes", "No"])
-    smoking_status = st.sidebar.selectbox(_( "smoking_status"), ["never smoked", "formerly smoked", "smokes", "Unknown"])
+    sb = st.sidebar
+    gender = sb.selectbox(_("gender"), get_opts(["Male", "Female"]))
+    chest_pain_type = sb.selectbox(_("chest pain type"), get_opts(["typical", "atypical", "non-anginal", "asymptomatic"]))
+    exercise_angina = sb.selectbox(_("exercise angina"), get_opts(["Yes", "No"]))
+    hypertension = sb.selectbox(_("hypertension"), get_opts(["Yes", "No"]))
+    heart_disease = sb.selectbox(_("heart_disease"), get_opts(["Yes", "No"]))
+    smoking_status = sb.selectbox(_("smoking_status"), get_opts(["never smoked", "formerly smoked", "smokes", "Unknown"]))
+    blood_pressure = sb.number_input(_("blood pressure"), 80, 200, 120)
+    cholesterol = sb.number_input(_("cholesterol"), 100, 400, 180)
+    max_heart_rate = sb.number_input(_("max heart rate"), 60, 220, 160)
+    plasma_glucose = sb.number_input(_("plasma glucose"), 50, 300, 90)
+    skin_thickness = sb.number_input(_("skin_thickness"), 7, 100, 25)
+    insulin = sb.number_input(_("insulin"), 0, 900, 80)
+    bmi = sb.number_input(_("bmi"), 10.0, 60.0, 24.5)
+    diabetes_pedigree = sb.number_input(_("diabetes_pedigree"), 0.0, 2.5, 0.5)
+    age = sb.number_input(_("age"), 1, 120, 50)
+    return pd.DataFrame([{
+        "gender": rev(gender), "chest pain type": rev(chest_pain_type),
+        "blood pressure": blood_pressure, "cholesterol": cholesterol,
+        "max heart rate": max_heart_rate, "exercise angina": rev(exercise_angina),
+        "plasma glucose": plasma_glucose, "skin_thickness": skin_thickness,
+        "insulin": insulin, "bmi": bmi, "diabetes_pedigree": diabetes_pedigree,
+        "hypertension": rev(hypertension), "heart_disease": rev(heart_disease),
+        "smoking_status": rev(smoking_status), "age": age
+    }])
 
-    blood_pressure = st.sidebar.number_input(_( "blood pressure"), 80, 200, 120)
-    cholesterol = st.sidebar.number_input(_( "cholesterol"), 100, 400, 180)
-    max_heart_rate = st.sidebar.number_input(_( "max heart rate"), 60, 220, 160)
-    plasma_glucose = st.sidebar.number_input(_( "plasma glucose"), 50, 300, 90)
-    skin_thickness = st.sidebar.number_input(_( "skin_thickness"), 7, 100, 25)
-    insulin = st.sidebar.number_input(_( "insulin"), 0, 900, 80)
-    bmi = st.sidebar.number_input(_( "bmi"), 10.0, 60.0, 24.5)
-    diabetes_pedigree = st.sidebar.number_input(_( "diabetes_pedigree"), 0.0, 2.5, 0.5)
-    age = st.sidebar.number_input(_( "age"), 1, 120, 50)
-
-    data = {
-        "gender": gender,
-        "chest pain type": chest_pain_type,
-        "blood pressure": blood_pressure,
-        "cholesterol": cholesterol,
-        "max heart rate": max_heart_rate,
-        "exercise angina": exercise_angina,
-        "plasma glucose": plasma_glucose,
-        "skin_thickness": skin_thickness,
-        "insulin": insulin,
-        "bmi": bmi,
-        "diabetes_pedigree": diabetes_pedigree,
-        "hypertension": hypertension,
-        "heart_disease": heart_disease,
-        "smoking_status": smoking_status,
-        "age": age
-    }
-
-    return pd.DataFrame([data])
-
-# Collect input
 original_input_df = user_input_features()
-input_df = original_input_df.copy()
 
-st.subheader(_( "patient_data"))
-st.write(original_input_df)
+LABEL_COLS = ["gender", "chest pain type", "exercise angina", "hypertension", "heart_disease", "smoking_status"]
 
-# Label encoders
-label_encoders = {
-    "gender": LabelEncoder(),
-    "chest pain type": LabelEncoder(),
-    "exercise angina": LabelEncoder(),
-    "hypertension": LabelEncoder(),
-    "heart_disease": LabelEncoder(),
-    "smoking_status": LabelEncoder()
-}
+def encode_df(df):
+    encoded = df.copy()
+    for col in LABEL_COLS:
+        le = LabelEncoder()
+        encoded[col] = le.fit_transform(encoded[col])
+    return encoded
 
-# Export format
-export_format = st.selectbox("Download format", ["CSV", "PDF"])
+def normalize_prediction(pred):
+    p = pred.lower()
+    return COLOR_TO_LEVEL.get(p, pred)
 
-# Predict button
-if st.button(_( "predict")):
-    try:
-        with st.spinner("🔄 ..."):
-            for col, le in label_encoders.items():
-                input_df[col] = le.fit_transform(input_df[col])
-            prediction = model.predict(input_df)[0]
-            probabilities = model.predict_proba(input_df)[0]
+def get_vital_status(name, val):
+    thresholds = {"blood pressure": (90, 140), "cholesterol": (0, 240), "max heart rate": (100, 220),
+                  "plasma glucose": (0, 150), "bmi": (18.5, 30)}
+    if name in thresholds:
+        lo, hi = thresholds[name]
+        if val < lo: return "Low", "status-warning"
+        elif val > hi: return "High", "status-danger"
+    return "Normal", "status-normal"
 
-        st.success(f"{_('predict')}: **{prediction}**")
+def build_explanation(raw, is_ar):
+    explanation = []
+    bp = raw["blood pressure"]
+    if bp > 140:
+        explanation.append(f"🫀 Blood Pressure = {bp} (>140) — " + ("ضغط الدم مرتفع." if is_ar else "High blood pressure."))
+    elif bp < 90:
+        explanation.append(f"🫀 Blood Pressure = {bp} (<90) — " + ("ضغط الدم منخفض." if is_ar else "Low blood pressure."))
+    chol = raw["cholesterol"]
+    if chol > 240:
+        explanation.append(f"🫀 Cholesterol = {chol} (>240) — " + ("كوليسترول مرتفع." if is_ar else "High cholesterol."))
+    hr = raw["max heart rate"]
+    if hr < 100:
+        explanation.append(f"🫀 Heart Rate = {hr} (<100) — " + ("معدل ضربات القلب منخفض." if is_ar else "Low heart rate."))
+    glucose = raw["plasma glucose"]
+    if glucose > 150:
+        explanation.append(f"🍩 Glucose = {glucose} (>150) — " + ("جلوكوز مرتفع." if is_ar else "High glucose."))
+    bmi_val = raw["bmi"]
+    if bmi_val > 30:
+        explanation.append(f"💓 BMI = {bmi_val} (>30) — " + ("مؤشر كتلة الجسم مرتفع." if is_ar else "High BMI."))
+    elif bmi_val < 18.5:
+        explanation.append(f"💓 BMI = {bmi_val} (<18.5) — " + ("نقص في الوزن." if is_ar else "Underweight."))
+    if raw["age"] > 60:
+        explanation.append(f"📅 Age = {raw['age']} — " + ("العمر المتقدم يزيد من الخطورة." if is_ar else "Older age increases risk."))
+    if raw["heart_disease"] == "Yes":
+        explanation.append("❤️ " + ("تاريخ مرضي بالقلب." if is_ar else "Heart disease history."))
+    if raw["hypertension"] == "Yes":
+        explanation.append("💢 " + ("ارتفاع ضغط الدم مزمن." if is_ar else "Chronic hypertension."))
+    if raw["smoking_status"] in ["smokes", "formerly smoked"]:
+        explanation.append("🚬 " + ("تاريخ مع التدخين." if is_ar else "Smoking history."))
+    if raw["chest pain type"] in ["atypical", "asymptomatic"]:
+        explanation.append("⚠️ " + ("ألم صدر غير نمطي." if is_ar else "Atypical chest pain."))
+    return explanation
 
+# ── PLOTLY DARK LAYOUT ──
+PLOTLY_LAYOUT = dict(
+    plot_bgcolor="rgba(0,0,0,0)", paper_bgcolor="rgba(0,0,0,0)",
+    font_color="#f0f0f5", title_font_color="#ffffff",
+    xaxis=dict(title_font_color="#a0a4b8", tickfont_color="#a0a4b8", gridcolor="rgba(255,255,255,0.05)"),
+    yaxis=dict(title_font_color="#a0a4b8", tickfont_color="#a0a4b8", gridcolor="rgba(255,255,255,0.05)"),
+    margin=dict(l=40, r=40, t=60, b=40)
+)
 
-
-    
-        if prediction.lower() == "yellow":
-          prediction = "Medium"
-        elif prediction.lower() == "red":
-          prediction = "Critical"
-        elif prediction.lower() == "green":
-          prediction = "Low"
-        elif prediction.lower() == "orange":
-          prediction = "High"
-
-        # Re-encode input_df using the same encoding used for prediction
-        encoded_input_df = original_input_df.copy()
-        for col, le in label_encoders.items():
-         encoded_input_df[col] = le.fit_transform(original_input_df[col])
-
-      
-
-        
-
-        # ---- TRIAGE ANIMATED BAR ----
-        triage_colors = {
-            "Critical": "#FF4B4B",
-            "High": "#FFA500",
-            "Medium": "#FFD700",
-            "Low": "#4CAF50"
-        }
-        triage_order = ["Critical", "High", "Medium", "Low"]
-
-        st.markdown("### 🖪 Triage Level Indicator")
-        st.markdown(f"""
-        <style>
-        .triage-container {{
-            width: 100%;
-            background-color: #eee;
-            border-radius: 20px;
-            padding: 3px;
-            box-shadow: 0px 0px 8px rgba(0,0,0,0.2);
-        }}
-
-        .triage-fill {{
-            height: 30px;
-            width: 0%;
-            background-color: {triage_colors.get(prediction, "#ccc")};
-            border-radius: 15px;
-            animation: fillBar 2s forwards;
-        }}
-
-        @keyframes fillBar {{
-            from {{ width: 0%; }}
-            to {{ width: 100%; }}
-        }}
-        </style>
-
-        <div class='triage-container'>
-          <div class='triage-fill'></div>
-        </div>
-        """, unsafe_allow_html=True)
-
-        # ---- END TRIAGE BAR ----
-
-    
-
-
-        st.markdown(f"### 🔍 {_('confidence')}")
-        prob_df = pd.DataFrame({
-            "Triage Level": model.classes_,
-            "Probability": probabilities
-        }).sort_values(by="Probability", ascending=False)
-
-        # Color map for triage levels
-        triage_color_map = {
-        "Critical": "#FF4B4B",  # red
-        "High": "#FFA500",      # orange
-    "Medium": "#FFD700",    # yellow
-    "Low": "#4CAF50",       # green
-    "red": "#FF4B4B",
-    "orange": "#FFA500",
-    "yellow": "#FFD700",
-    "green": "#4CAF50"
-}
-        fig = px.bar(
-            prob_df,
-            x="Triage Level",
-            y="Probability",
-            text_auto='.2f',
-            title=_("confidence"),
-            color="Triage Level",
-            color_discrete_map=triage_color_map
-        )
-
-        fig.update_layout(
-            plot_bgcolor="#2c2c3e",
-            paper_bgcolor="#2c2c3e",
-            font_color="#f0f0f5",
-            title_font_color="#ffffff",
-            xaxis=dict(
-                title_font_color="#f0f0f5",
-                tickfont_color="#f0f0f5"
-            ),
-            yaxis=dict(
-                title_font_color="#f0f0f5",
-                tickfont_color="#f0f0f5"
-            ),
-    showlegend=False
-        )
-        # Style box using Streamlit markdown and target the iframe or div
-        st.markdown("""
-    <style>
-    .plotly-container iframe, .plotly-container div {
-        background-color: #2e2e3e;
-        border-radius: 10px;
-        box-shadow: 0 2px 6px rgba(0,0,0,0.4);
-        padding: 1rem;
-        color: #f0f0f5;
-    }
-    </style>
+# ── HEADER ──
+st.markdown(f"""
+<div class="app-header">
+    <h1>{_("app_title")}</h1>
+    <p>{_("app_subtitle")}</p>
+</div>
 """, unsafe_allow_html=True)
+st.markdown(HEARTBEAT_SVG, unsafe_allow_html=True)
 
+# ── TABS ──
+tabs = st.tabs([_("tab_predict"), _("tab_analytics"), _("tab_compare"), _("tab_history")])
 
-    
+# ═══════════════════════════════════════════
+# TAB 1: TRIAGE PREDICTION
+# ═══════════════════════════════════════════
+with tabs[0]:
+    st.markdown(f"### 🏥 {_('title')}")
 
+    # Vital Signs Cards
+    st.markdown(f"#### 📊 {_('vital_signs')}")
+    vitals = {"blood pressure": original_input_df.iloc[0]["blood pressure"],
+              "cholesterol": original_input_df.iloc[0]["cholesterol"],
+              "max heart rate": original_input_df.iloc[0]["max heart rate"],
+              "plasma glucose": original_input_df.iloc[0]["plasma glucose"],
+              "bmi": original_input_df.iloc[0]["bmi"],
+              "age": original_input_df.iloc[0]["age"]}
 
-         # Display with container class
-        st.markdown('<div class="plotly-container">', unsafe_allow_html=True)
-        st.plotly_chart(fig, use_container_width=True)
-        st.markdown('</div>', unsafe_allow_html=True)
-        
-        if max(probabilities) < 0.6:
-            st.warning("⚠️ " + ("النموذج غير واثق بدرجة كافية. يُرجى استشارة الطبيب." if is_ar else "Model not confident. Clinical review advised."))
+    cols = st.columns(6)
+    icons = ["🫀", "🧪", "💓", "🍩", "🏋️", "⏳"]
+    for i, (name, val) in enumerate(vitals.items()):
+        status_text, status_class = get_vital_status(name, val)
+        with cols[i]:
+            st.markdown(f"""
+            <div class="vital-card">
+                <div style="font-size:1.5rem;">{icons[i]}</div>
+                <div class="vital-value">{val}</div>
+                <div class="vital-label">{name.title()}</div>
+                <div class="vital-status {status_class}">{status_text}</div>
+            </div>
+            """, unsafe_allow_html=True)
 
-        st.markdown(f"### 📝 {_('explanation')}")
-        raw = original_input_df.iloc[0]
-        explanation = []
+    st.markdown("<br>", unsafe_allow_html=True)
 
-        thresholds = {
-            "blood pressure": 140,
-            "cholesterol": 240,
-            "plasma glucose": 150,
-            "bmi": 30,
-            "max heart rate": 100
-        }
+    # Export format
+    export_format = st.selectbox("📥 Download format", ["CSV", "PDF"])
 
-        bp = raw["blood pressure"]
-        if bp > thresholds["blood pressure"]:
-            explanation.append(f"🫀 {_( 'blood pressure')} = {bp} (> {thresholds['blood pressure']}) — " +
-                               ("ضغط الدم مرتفع." if is_ar else "High blood pressure."))
-        elif bp < 90:
-            explanation.append(f"🫀 {_( 'blood pressure')} = {bp} (< 90) — " +
-                               ("ضغط الدم منخفض." if is_ar else "Low blood pressure."))
-
-        chol = raw["cholesterol"]
-        if chol > thresholds["cholesterol"]:
-            explanation.append(f"🫀 {_( 'cholesterol')} = {chol} (> {thresholds['cholesterol']}) — " +
-                               ("كوليسترول مرتفع." if is_ar else "High cholesterol."))
-
-        hr = raw["max heart rate"]
-        if hr < thresholds["max heart rate"]:
-            explanation.append(f"🫀 {_( 'max heart rate')} = {hr} (< {thresholds['max heart rate']}) — " +
-                               ("معدل ضربات القلب منخفض." if is_ar else "Low heart rate."))
-
-        glucose = raw["plasma glucose"]
-        if glucose > thresholds["plasma glucose"]:
-            explanation.append(f"🍩 {_( 'plasma glucose')} = {glucose} (> {thresholds['plasma glucose']}) — " +
-                               ("جلوكوز مرتفع." if is_ar else "High glucose."))
-
-        bmi = raw["bmi"]
-        if bmi > thresholds["bmi"]:
-            explanation.append(f"💓 {_( 'bmi')} = {bmi} (> {thresholds['bmi']}) — " +
-                               ("مؤشر كتلة الجسم مرتفع." if is_ar else "High BMI."))
-        elif bmi < 18.5:
-            explanation.append(f"💓 {_( 'bmi')} = {bmi} (< 18.5) — " +
-                               ("نقص في الوزن." if is_ar else "Underweight."))
-
-        if raw["age"] > 60:
-            explanation.append(f"📅 {_( 'age')} = {raw['age']} — " +
-                               ("العمر المتقدم يزيد من الخطورة." if is_ar else "Older age increases risk."))
-        if raw["heart_disease"] == "Yes":
-            explanation.append("❤️ " + ("تاريخ مرضي بالقلب." if is_ar else "Heart disease history."))
-        if raw["hypertension"] == "Yes":
-            explanation.append("💢 " + ("ارتفاع ضغط الدم مزمن." if is_ar else "Chronic hypertension."))
-        if raw["smoking_status"] in ["smokes", "formerly smoked"]:
-            explanation.append("🚬 " + ("تاريخ مع التدخين." if is_ar else "Smoking history."))
-        if raw["chest pain type"] in ["atypical", "asymptomatic"]:
-            explanation.append("⚠️ " + ("ألم صدر غير نمطي." if is_ar else "Atypical chest pain."))
-
-        if explanation:
-            for line in explanation:
-                st.markdown(f"- {line}")
+    # Predict
+    if st.button(_("predict"), use_container_width=True):
+        if model is None:
+            st.error("Model file not found!")
         else:
-            st.markdown("- لا توجد عوامل خطورة." if is_ar else "- No major risk factors detected.")
+            try:
+                with st.spinner("🔄 Analyzing patient data..."):
+                    encoded = encode_df(original_input_df)
+                    prediction = model.predict(encoded)[0]
+                    probabilities = model.predict_proba(encoded)[0]
+
+                prediction = normalize_prediction(prediction)
+
+                # Badge
+                badge_class = TRIAGE_BADGES.get(prediction, "badge-medium")
+                st.markdown(f"""
+                <div style="text-align:center;">
+                    <div class="triage-badge {badge_class}">
+                        {translated_pred(prediction)}
+                    </div>
+                </div>
+                """, unsafe_allow_html=True)
+
+                # Confidence Chart
+                st.markdown(f"### 🔍 {_('confidence')}")
+                classes = [normalize_prediction(c) for c in model.classes_]
+                prob_df = pd.DataFrame({"Level": classes, "Probability": probabilities})
+                prob_df = prob_df.sort_values("Probability", ascending=True)
+
+                fig = go.Figure(go.Bar(
+                    x=prob_df["Probability"], y=prob_df["Level"],
+                    orientation='h', text=[f"{p:.1%}" for p in prob_df["Probability"]],
+                    textposition='outside', textfont=dict(color='white', size=13),
+                    marker=dict(color=[TRIAGE_COLORS.get(l, "#4cc9f0") for l in prob_df["Level"]],
+                                line=dict(width=0), cornerradius=8)
+                ))
+                fig.update_layout(**PLOTLY_LAYOUT, height=280, showlegend=False,
+                                  title=dict(text=_("confidence"), font=dict(size=16)))
+                st.plotly_chart(fig, use_container_width=True)
+
+                if max(probabilities) < 0.6:
+                    st.warning("⚠️ " + ("النموذج غير واثق. يُرجى استشارة الطبيب." if is_ar else "Model not confident. Clinical review advised."))
+
+                # Radar Chart
+                st.markdown(f"### 🎯 {_('risk_profile')}")
+                raw = original_input_df.iloc[0]
+                radar_cats = ["Blood Pressure", "Cholesterol", "Heart Rate", "Glucose", "BMI", "Age"]
+                radar_max = [200, 400, 220, 300, 60, 120]
+                radar_vals = [raw["blood pressure"], raw["cholesterol"], raw["max heart rate"],
+                              raw["plasma glucose"], raw["bmi"], raw["age"]]
+                radar_norm = [v / m * 100 for v, m in zip(radar_vals, radar_max)]
+                radar_norm.append(radar_norm[0])
+                radar_cats_closed = radar_cats + [radar_cats[0]]
+
+                fig_radar = go.Figure(go.Scatterpolar(
+                    r=radar_norm, theta=radar_cats_closed, fill='toself',
+                    fillcolor='rgba(123,47,247,0.15)', line=dict(color='#7b2ff7', width=2),
+                    marker=dict(size=6, color='#4cc9f0')
+                ))
+                fig_radar.update_layout(
+                    polar=dict(
+                        bgcolor='rgba(0,0,0,0)',
+                        radialaxis=dict(visible=True, range=[0, 100], gridcolor='rgba(255,255,255,0.08)',
+                                        tickfont=dict(color='#a0a4b8', size=9)),
+                        angularaxis=dict(gridcolor='rgba(255,255,255,0.08)',
+                                         tickfont=dict(color='#f0f0f5', size=11))
+                    ),
+                    paper_bgcolor='rgba(0,0,0,0)', font_color='#f0f0f5',
+                    height=400, margin=dict(l=60, r=60, t=40, b=40), showlegend=False
+                )
+                st.plotly_chart(fig_radar, use_container_width=True)
+
+                # Explanation
+                st.markdown(f"### 📝 {_('explanation')}")
+                explanation = build_explanation(raw, is_ar)
+                if explanation:
+                    for line in explanation:
+                        st.markdown(f'<div class="risk-item">{line}</div>', unsafe_allow_html=True)
+                else:
+                    st.markdown("✅ " + ("لا توجد عوامل خطورة." if is_ar else "No major risk factors detected."))
+
+                # Save to history
+                st.session_state["history"].append({
+                    "time": datetime.now().strftime("%H:%M:%S"),
+                    "model": selected_model_name,
+                    "prediction": prediction,
+                    "confidence": f"{max(probabilities):.1%}",
+                    "age": int(raw["age"]),
+                    "gender": raw["gender"]
+                })
+
+                # Export
+                st.markdown("---")
+                if export_format == "CSV":
+                    csv_data = original_input_df.copy()
+                    csv_data["Triage Prediction"] = prediction
+                    st.download_button("⬇️ Download CSV", csv_data.to_csv(index=False),
+                                       file_name="triage_result.csv", use_container_width=True)
+                else:
+                    pdf_buffer = BytesIO()
+                    pdf = canvas.Canvas(pdf_buffer, pagesize=letter)
+                    pdf.setFont("Helvetica-Bold", 16)
+                    pdf.drawString(30, 770, "TriageAI Pro - Patient Report")
+                    pdf.setFont("Helvetica", 11)
+                    y = 740
+                    for key, val in raw.items():
+                        pdf.drawString(30, y, f"{key}: {val}")
+                        y -= 18
+                    y -= 10
+                    pdf.setFont("Helvetica-Bold", 13)
+                    pdf.drawString(30, y, f"Prediction: {prediction}")
+                    y -= 25
+                    pdf.setFont("Helvetica", 10)
+                    for line in explanation:
+                        clean = line.encode('ascii', 'ignore').decode()
+                        if y < 80:
+                            pdf.showPage()
+                            y = 760
+                        pdf.drawString(30, y, "• " + clean)
+                        y -= 16
+                    pdf.save()
+                    st.download_button("⬇️ Download PDF", data=pdf_buffer.getvalue(),
+                                       file_name="triage_report.pdf", use_container_width=True)
+
+            except Exception as e:
+                st.error(f"Prediction failed: {e}")
+
+# ═══════════════════════════════════════════
+# TAB 2: ANALYTICS DASHBOARD
+# ═══════════════════════════════════════════
+with tabs[1]:
+    st.markdown("### 📊 Dataset Analytics")
+    data_path = os.path.join(BASE_DIR, "patient_priority.csv")
+    if os.path.exists(data_path):
+        df = pd.read_csv(data_path)
+        df["triage"] = df["triage"].fillna("unknown")
+        df["triage_level"] = df["triage"].map(COLOR_TO_LEVEL).fillna(df["triage"])
+
+        c1, c2 = st.columns(2)
+
+        with c1:
+            st.markdown('<div class="glass-card">', unsafe_allow_html=True)
+            counts = df["triage_level"].value_counts()
+            fig_dist = go.Figure(go.Bar(
+                x=counts.index, y=counts.values,
+                marker=dict(color=[TRIAGE_COLORS.get(l, "#4cc9f0") for l in counts.index], cornerradius=8),
+                text=counts.values, textposition='outside', textfont=dict(color='white')
+            ))
+            fig_dist.update_layout(**PLOTLY_LAYOUT, title="Triage Level Distribution", height=350)
+            st.plotly_chart(fig_dist, use_container_width=True)
+            st.markdown('</div>', unsafe_allow_html=True)
+
+        with c2:
+            st.markdown('<div class="glass-card">', unsafe_allow_html=True)
+            age_bins = pd.cut(df["age"], bins=[0, 30, 45, 60, 120], labels=["<30", "30-45", "45-60", "60+"])
+            age_triage = pd.crosstab(age_bins, df["triage_level"])
+            fig_age = go.Figure()
+            for level in age_triage.columns:
+                fig_age.add_trace(go.Bar(
+                    name=level, x=age_triage.index.astype(str), y=age_triage[level],
+                    marker_color=TRIAGE_COLORS.get(level, "#4cc9f0")
+                ))
+            fig_age.update_layout(**PLOTLY_LAYOUT, barmode='stack',
+                                  title="Age Group vs Triage", height=350, showlegend=True,
+                                  legend=dict(font=dict(color='#a0a4b8')))
+            st.plotly_chart(fig_age, use_container_width=True)
+            st.markdown('</div>', unsafe_allow_html=True)
+
+        # Correlation heatmap
+        st.markdown('<div class="glass-card">', unsafe_allow_html=True)
+        num_cols = ["age", "blood pressure", "cholesterol", "max heart rate",
+                    "plasma glucose", "bmi", "insulin", "skin_thickness"]
+        existing = [c for c in num_cols if c in df.columns]
+        corr = df[existing].corr()
+        fig_corr = go.Figure(go.Heatmap(
+            z=corr.values, x=corr.columns, y=corr.columns,
+            colorscale=[[0, '#0a0e27'], [0.5, '#7b2ff7'], [1, '#4cc9f0']],
+            text=np.round(corr.values, 2), texttemplate="%{text}", textfont=dict(size=10)
+        ))
+        fig_corr.update_layout(paper_bgcolor='rgba(0,0,0,0)', plot_bgcolor='rgba(0,0,0,0)',
+                               font_color='#f0f0f5', height=450, title="Feature Correlation Heatmap",
+                               xaxis=dict(tickfont=dict(color='#a0a4b8')),
+                               yaxis=dict(tickfont=dict(color='#a0a4b8')))
+        st.plotly_chart(fig_corr, use_container_width=True)
+        st.markdown('</div>', unsafe_allow_html=True)
+
+        # Dataset stats
+        st.markdown("#### 📈 Dataset Summary")
+        mc1, mc2, mc3, mc4 = st.columns(4)
+        mc1.metric("Total Patients", f"{len(df):,}")
+        mc2.metric("Features", len(df.columns))
+        mc3.metric("Avg Age", f"{df['age'].mean():.1f}")
+        mc4.metric("Triage Levels", df["triage_level"].nunique())
+    else:
+        st.info("Dataset file not found.")
+
+# ═══════════════════════════════════════════
+# TAB 3: MODEL COMPARISON
+# ═══════════════════════════════════════════
+with tabs[2]:
+    st.markdown("### 🔬 Multi-Model Comparison")
+    st.markdown("Run all available models on the same patient to compare predictions.")
+
+    if st.button(_("run_all"), use_container_width=True):
+        results = []
+        encoded = encode_df(original_input_df)
+        for name, fname in MODEL_FILES.items():
+            try:
+                m = load_model(name)
+                if m is None:
+                    continue
+                pred = normalize_prediction(m.predict(encoded)[0])
+                probs = m.predict_proba(encoded)[0]
+                conf = max(probs)
+                results.append({"Model": name, "Prediction": pred, "Confidence": conf})
+            except:
+                pass
+
+        if results:
+            best = max(results, key=lambda x: x["Confidence"])
+
+            # Model cards grid
+            cols_per_row = 3
+            for i in range(0, len(results), cols_per_row):
+                cols = st.columns(cols_per_row)
+                for j, col in enumerate(cols):
+                    if i + j < len(results):
+                        r = results[i + j]
+                        is_best = r["Model"] == best["Model"]
+                        badge = TRIAGE_BADGES.get(r["Prediction"], "badge-medium")
+                        border_style = "border-color: rgba(6,214,160,0.6); box-shadow: 0 0 20px rgba(6,214,160,0.15);" if is_best else ""
+                        color = TRIAGE_COLORS.get(r["Prediction"], "#4cc9f0")
+                        with col:
+                            st.markdown(f"""
+                            <div class="model-card" style="{border_style}">
+                                <div class="model-name">{'👑 ' if is_best else ''}{r['Model']}</div>
+                                <div class="model-pred" style="color:{color}">{translated_pred(r['Prediction'])}</div>
+                                <div class="model-conf">{r['Confidence']:.1%} confidence</div>
+                            </div>
+                            """, unsafe_allow_html=True)
+
+            st.markdown("<br>", unsafe_allow_html=True)
+
+            # Agreement chart
+            st.markdown(f"#### 📊 {_('model_agreement')}")
+            pred_counts = pd.DataFrame(results)["Prediction"].value_counts()
+            fig_agree = go.Figure(go.Pie(
+                labels=pred_counts.index, values=pred_counts.values,
+                marker=dict(colors=[TRIAGE_COLORS.get(l, "#4cc9f0") for l in pred_counts.index]),
+                hole=0.5, textfont=dict(color='white', size=14)
+            ))
+            fig_agree.update_layout(paper_bgcolor='rgba(0,0,0,0)', font_color='#f0f0f5',
+                                    height=350, showlegend=True,
+                                    legend=dict(font=dict(color='#a0a4b8')),
+                                    title="Model Prediction Agreement")
+            st.plotly_chart(fig_agree, use_container_width=True)
+
+            # Results table
+            res_df = pd.DataFrame(results)
+            res_df["Confidence"] = res_df["Confidence"].apply(lambda x: f"{x:.1%}")
+            st.dataframe(res_df, use_container_width=True, hide_index=True)
+
+# ═══════════════════════════════════════════
+# TAB 4: PATIENT HISTORY
+# ═══════════════════════════════════════════
+with tabs[3]:
+    st.markdown("### 📋 Session History")
+    history = st.session_state["history"]
+
+    if not history:
+        st.info(_("no_history"))
+    else:
+        # Stats
+        mc1, mc2, mc3 = st.columns(3)
+        mc1.metric("Total Predictions", len(history))
+        preds = [h["prediction"] for h in history]
+        from collections import Counter
+        most_common = Counter(preds).most_common(1)[0][0]
+        mc2.metric("Most Common", translated_pred(most_common))
+        confs = [float(h["confidence"].strip('%')) for h in history]
+        mc3.metric("Avg Confidence", f"{sum(confs)/len(confs):.1f}%")
+
+        # History table
+        hist_df = pd.DataFrame(history)
+        st.dataframe(hist_df, use_container_width=True, hide_index=True)
 
         # Export
-        if export_format == "CSV":
-            csv_data = original_input_df.copy()
-            csv_data["Triage Prediction"] = prediction
-            st.download_button("⬇️ Download CSV", csv_data.to_csv(index=False), file_name="triage_result.csv")
-        else:
-            pdf_buffer = BytesIO()
-            pdf = canvas.Canvas(pdf_buffer, pagesize=letter)
-            pdf.setFont("Helvetica", 12)
-            y = 750
-            pdf.drawString(30, y, "Patient Triage Prediction Report")
-            y -= 30
-            for key, val in raw.items():
-                pdf.drawString(30, y, f"{key}: {val}")
-                y -= 20
-            y -= 10
-            pdf.drawString(30, y, f"Prediction: {prediction}")
-            y -= 30
-            for line in explanation:
-                if y < 100:
-                    pdf.showPage()
-                    y = 750
-                pdf.drawString(30, y, "- " + line)
-                y -= 20
-            pdf.save()
-            st.download_button("⬇️ Download PDF", data=pdf_buffer.getvalue(), file_name="triage_report.pdf")
+        c1, c2 = st.columns(2)
+        with c1:
+            csv = hist_df.to_csv(index=False)
+            st.download_button(_("export_history"), csv, "triage_history.csv", use_container_width=True)
+        with c2:
+            if st.button(_("clear_history"), use_container_width=True):
+                st.session_state["history"] = []
+                st.rerun()
 
-    except Exception as e:
-        st.error(f"Prediction failed: {e}")
-
-st.markdown("<div style='position: fixed; bottom: 10px; right: 10px; font-size: 10px; color: gray;'>FOR ACADEMIC PURPOSES ONLY</div>", unsafe_allow_html=True)
+# ── Footer ──
+st.markdown("""
+<div class="app-footer">
+    🏥 TriageAI Pro — Advanced Medical Triage System<br>
+    <span style="color:#ff3860;">FOR ACADEMIC PURPOSES ONLY</span>
+</div>
+""", unsafe_allow_html=True)
